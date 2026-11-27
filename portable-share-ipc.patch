@@ -1,0 +1,56 @@
+diff --git a/src/bind/subsystems/system.rs b/src/bind/subsystems/system.rs
+index e43a42ff..bfaf4187 100644
+--- a/src/bind/subsystems/system.rs
++++ b/src/bind/subsystems/system.rs
+@@ -158,10 +158,7 @@ async fn bind(
+ 				perms:		None,
+ 			},
+ 		},
+-		BindRule::VirtualFS {
+-			dest:	"/dev/mqueue".into(),
+-			class:	crate::bind::types::VirtualFS::Mqueue,
+-		},
++		// No /dev/mqueue: mounting mqueue requires a private IPC namespace
+ 		BindRule::VirtualFS {
+ 			dest:	"/top.kimiblock.portable".into(),
+ 			class:	crate::bind::types::VirtualFS::Tmpfs {
+diff --git a/src/spawn/systemd/cmdline.rs b/src/spawn/systemd/cmdline.rs
+index e2700625..40814ccd 100644
+--- a/src/spawn/systemd/cmdline.rs
++++ b/src/spawn/systemd/cmdline.rs
+@@ -8,14 +8,19 @@ pub async fn cmdline(spawn: std::sync::Arc<crate::spawn::Spawn>) -> (String, Vec
+ 
+ 	let argv0 = String::from("bwrap");
+ 
++	// Same as --unshare-all, minus --unshare-ipc: Qt's MIT-SHM probe uses a
++	// System V segment, which the X server cannot see across IPC namespaces.
+ 	let mut cmd = vec![
+ 		String::from("bwrap"),
+ 		String::from("--new-session"),
+-		String::from("--unshare-all"),
++		String::from("--unshare-user-try"),
++		String::from("--unshare-pid"),
++		String::from("--unshare-uts"),
++		String::from("--unshare-cgroup-try"),
+ 	];
+ 
+-	if spawn.config.network.allow_network {
+-		cmd.push(String::from("--share-net"));
++	if !spawn.config.network.allow_network {
++		cmd.push(String::from("--unshare-net"));
+ 	};
+ 
+ 	cmd.extend(
+diff --git a/src/spawn/systemd/start_transient.rs b/src/spawn/systemd/start_transient.rs
+index 8798e0c8..987bdc14 100644
+--- a/src/spawn/systemd/start_transient.rs
++++ b/src/spawn/systemd/start_transient.rs
+@@ -341,7 +341,7 @@ async fn generate_properties(
+ 	vec.push(
+ 		(
+ 			String::from("PrivateIPC"),
+-			OwnedValue::from(true),
++			OwnedValue::from(false),
+ 		)
+ 	);
+ 
