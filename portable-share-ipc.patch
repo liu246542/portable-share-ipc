@@ -1,48 +1,127 @@
+diff --git a/doc/packager/02-X11.md b/doc/packager/02-X11.md
+index da9318ec..1f8c286c 100644
+--- a/doc/packager/02-X11.md
++++ b/doc/packager/02-X11.md
+@@ -14,3 +14,5 @@ Configuration options:
+ X11 is considered unsafe and legacy for Portable. It is advised to leave configuration option `waylandOnly` as `true`, of which allows X11 only on pure X environment.
+ 
+ Be advised: Portable unshares the IPC namespace with sandbox, which implies that X11 shared memory extension will not work, indicating (in theory) a performance impact for X windows.
++
++Some applications break without MIT-SHM (e.g. WeChat 4.1.13 stops repainting). For those, set `advanced.share_ipc = true` to share the host IPC namespace. This exposes host System V IPC objects and POSIX message queues to the sandbox, so only enable it where needed.
+diff --git a/example.toml b/example.toml
+index c7d1d047..a21a9004 100644
+--- a/example.toml
++++ b/example.toml
+@@ -154,3 +154,9 @@ flatpak_env = true
+ # Allows debugging syscalls to be made inside the sandbox. This has the potential to be exploited.
+ # Previously debugging.
+ allow_debug = false
++
++# Share the host IPC namespace (System V IPC and POSIX message queues) with the sandbox.
++# Some X11 applications need this for the MIT-SHM extension, e.g. WeChat 4.1.13 stops
++# 	repainting without it. Weakens isolation: the sandbox can see and use host SysV IPC objects.
++# Defaults to false.
++share_ipc = false
 diff --git a/src/bind/subsystems/system.rs b/src/bind/subsystems/system.rs
-index e43a42ff..bfaf4187 100644
+index e43a42ff..df3c0b48 100644
 --- a/src/bind/subsystems/system.rs
 +++ b/src/bind/subsystems/system.rs
-@@ -158,10 +158,7 @@ async fn bind(
- 				perms:		None,
- 			},
+@@ -336,6 +336,19 @@ async fn bind(
+ 		*/
+ 	];
+ 
++	if config.advanced.share_ipc {
++		/*
++			bwrap cannot mount mqueue without a private IPC namespace
++		*/
++		ret.retain(|rule| !matches!(
++			rule,
++			BindRule::VirtualFS {
++				class:	crate::bind::types::VirtualFS::Mqueue,
++				..
++			}
++		));
++	};
++
+ 	if config.advanced.flatpak_env {
+ 		ret.push(
+ 			BindRule::Path {
+diff --git a/src/pref/config/config_definition.rs b/src/pref/config/config_definition.rs
+index 9c0d7321..a757564f 100644
+--- a/src/pref/config/config_definition.rs
++++ b/src/pref/config/config_definition.rs
+@@ -283,6 +283,14 @@ pub struct Advanced {
+ 
+ 	#[serde(alias = "debugging")]
+ 	pub allow_debug:	bool,
++
++	/**
++		Share the host IPC namespace (System V IPC and POSIX message queues).
++		Needed by X11 applications whose MIT-SHM setup relies on System V shared memory,
++		e.g. WeChat 4.1.13, which stops repainting without MIT-SHM.
++	*/
++	#[serde(alias = "shareIPC")]
++	pub share_ipc:		bool,
+ }
+ 
+ impl Default for Advanced {
+@@ -295,6 +303,7 @@ impl Default for Advanced {
+ 			allow_kde_status: false,
+ 			flatpak_env: true,
+ 			allow_debug: false,
++			share_ipc: false,
+ 		}
+ 	}
+ }
+diff --git a/src/pref/config/config_legacy.rs b/src/pref/config/config_legacy.rs
+index 2ed232c3..ede24dad 100644
+--- a/src/pref/config/config_legacy.rs
++++ b/src/pref/config/config_legacy.rs
+@@ -91,6 +91,7 @@ pub async fn get_legacy_conf(path: &std::path::Path) -> Result<Config, LegacyCon
+ 			allow_kde_status: false,
+ 			flatpak_env: decoded_legacy_conf.flatpak_info,
+ 			allow_debug: false,
++			share_ipc: false,
  		},
--		BindRule::VirtualFS {
--			dest:	"/dev/mqueue".into(),
--			class:	crate::bind::types::VirtualFS::Mqueue,
--		},
-+		// No /dev/mqueue: mounting mqueue requires a private IPC namespace
- 		BindRule::VirtualFS {
- 			dest:	"/top.kimiblock.portable".into(),
- 			class:	crate::bind::types::VirtualFS::Tmpfs {
+ 	})
+ }
 diff --git a/src/spawn/systemd/cmdline.rs b/src/spawn/systemd/cmdline.rs
-index e2700625..40814ccd 100644
+index e2700625..082671fc 100644
 --- a/src/spawn/systemd/cmdline.rs
 +++ b/src/spawn/systemd/cmdline.rs
-@@ -8,14 +8,19 @@ pub async fn cmdline(spawn: std::sync::Arc<crate::spawn::Spawn>) -> (String, Vec
- 
- 	let argv0 = String::from("bwrap");
- 
-+	// Same as --unshare-all, minus --unshare-ipc: Qt's MIT-SHM probe uses a
-+	// System V segment, which the X server cannot see across IPC namespaces.
+@@ -11,11 +11,27 @@ pub async fn cmdline(spawn: std::sync::Arc<crate::spawn::Spawn>) -> (String, Vec
  	let mut cmd = vec![
  		String::from("bwrap"),
  		String::from("--new-session"),
 -		String::from("--unshare-all"),
-+		String::from("--unshare-user-try"),
-+		String::from("--unshare-pid"),
-+		String::from("--unshare-uts"),
-+		String::from("--unshare-cgroup-try"),
  	];
  
 -	if spawn.config.network.allow_network {
 -		cmd.push(String::from("--share-net"));
-+	if !spawn.config.network.allow_network {
-+		cmd.push(String::from("--unshare-net"));
++	if spawn.config.advanced.share_ipc {
++		/*
++			Same as --unshare-all, minus --unshare-ipc: Qt's MIT-SHM probe uses a
++			System V segment, which the X server cannot see across IPC namespaces.
++		*/
++		cmd.extend([
++			String::from("--unshare-user-try"),
++			String::from("--unshare-pid"),
++			String::from("--unshare-uts"),
++			String::from("--unshare-cgroup-try"),
++		]);
++		if !spawn.config.network.allow_network {
++			cmd.push(String::from("--unshare-net"));
++		};
++	} else {
++		cmd.push(String::from("--unshare-all"));
++		if spawn.config.network.allow_network {
++			cmd.push(String::from("--share-net"));
++		};
  	};
  
  	cmd.extend(
 diff --git a/src/spawn/systemd/start_transient.rs b/src/spawn/systemd/start_transient.rs
-index 8798e0c8..987bdc14 100644
+index 8798e0c8..8fcbff40 100644
 --- a/src/spawn/systemd/start_transient.rs
 +++ b/src/spawn/systemd/start_transient.rs
 @@ -341,7 +341,7 @@ async fn generate_properties(
@@ -50,7 +129,7 @@ index 8798e0c8..987bdc14 100644
  		(
  			String::from("PrivateIPC"),
 -			OwnedValue::from(true),
-+			OwnedValue::from(false),
++			OwnedValue::from(!spawn.config.advanced.share_ipc),
  		)
  	);
  
